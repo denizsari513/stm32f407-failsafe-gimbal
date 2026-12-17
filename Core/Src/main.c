@@ -61,6 +61,9 @@ static char usb_tx_buf[128];
 static Servo_t servo_roll;
 static Servo_t servo_pitch;
 static volatile uint8_t tim6_tick_flag = 0U;
+
+#define ADC_DMA_BUF_LEN  (16U)
+static volatile uint16_t adc_dma_buf[ADC_DMA_BUF_LEN];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -84,6 +87,24 @@ static void update_complementary_filter(const MPU9250_t *s, float dt)
 
   roll_deg  = COMP_ALPHA * (roll_deg  + (s->gx_dps * dt)) + ((1.0f - COMP_ALPHA) * roll_acc);
   pitch_deg = COMP_ALPHA * (pitch_deg + (s->gy_dps * dt)) + ((1.0f - COMP_ALPHA) * pitch_acc);
+}
+
+static float pot_gain = 1.0f;
+
+static float read_pot_gain(void)
+{
+  uint32_t sum = 0U;
+  for (uint32_t i = 0U; i < ADC_DMA_BUF_LEN; i++)
+  {
+    sum += adc_dma_buf[i];
+  }
+
+  float avg_raw = (float)sum / (float)ADC_DMA_BUF_LEN;
+  float target_gain = (avg_raw / 4095.0f) * 1.5f; /* 0.00 .. 1.50 */
+
+  /* Hafif EMA filtresi ile yumusak gecis */
+  pot_gain = (0.85f * pot_gain) + (0.15f * target_gain);
+  return pot_gain;
 }
 /* USER CODE END 0 */
 
@@ -161,7 +182,11 @@ int main(void)
     {
       imu_fault = 1U;
     }
+    /* ADC1 -> SRAM surekli DMA transferini baslat (16-bit Half Word buffer) */
+      HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_dma_buf, ADC_DMA_BUF_LEN);
 
+      /* Kritik: Kesme firtinasini (ISR spam) onlemek icin HT ve TC kesmelerini kapat */
+      __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_HT | DMA_IT_TC);
     /* 100 Hz deterministik kontrol dongusunu baslat */
       HAL_TIM_Base_Start_IT(&htim6);
   /* USER CODE END 2 */
@@ -190,8 +215,9 @@ int main(void)
                 update_complementary_filter(&imu, 0.01f);
 
                 /* TIM3 CCR3 & CCR4 guncelle (Software Clamping: -60..+60 deg) */
-                uint16_t us_roll  = Servo_SetAngle(&servo_roll,  roll_deg);
-                uint16_t us_pitch = Servo_SetAngle(&servo_pitch, pitch_deg);
+                float gain = read_pot_gain();
+                uint16_t us_roll  = Servo_SetAngle(&servo_roll,  roll_deg  * gain);
+                uint16_t us_pitch = Servo_SetAngle(&servo_pitch, pitch_deg * gain);
 
                 /* Telemetri ve Yesil LED: 100 Hz / 5 = 20 Hz */
                 static uint8_t telem_div = 0U;
@@ -202,8 +228,8 @@ int main(void)
                   HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);
 
                   int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf),
-                                     "R:%.1f (%uus) | P:%.1f (%uus)\r\n",
-                                     roll_deg, us_roll, pitch_deg, us_pitch);
+                                     "R:%.1f (%uus) | P:%.1f (%uus) | K:%.2f\r\n",
+                                     roll_deg, us_roll, pitch_deg, us_pitch, gain);
                   if (len > 0)
                   {
                     CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
