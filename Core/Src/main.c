@@ -27,7 +27,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
+#include "mpu9250.h"
+#include "usbd_cdc_if.h"
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,7 +51,10 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+static MPU9250_t imu;
+static uint8_t imu_fault = 0U;
+static uint8_t imu_err_count = 0U;
+static char usb_tx_buf[128];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -59,7 +65,20 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+#define RAD_TO_DEG    (57.2957795f)
+#define COMP_ALPHA    (0.98f)
 
+static float roll_deg = 0.0f;
+static float pitch_deg = 0.0f;
+
+static void update_complementary_filter(const MPU9250_t *s, float dt)
+{
+  float roll_acc  = atan2f(s->ay_g, s->az_g) * RAD_TO_DEG;
+  float pitch_acc = atan2f(-s->ax_g, sqrtf((s->ay_g * s->ay_g) + (s->az_g * s->az_g))) * RAD_TO_DEG;
+
+  roll_deg  = COMP_ALPHA * (roll_deg  + (s->gx_dps * dt)) + ((1.0f - COMP_ALPHA) * roll_acc);
+  pitch_deg = COMP_ALPHA * (pitch_deg + (s->gy_dps * dt)) + ((1.0f - COMP_ALPHA) * pitch_acc);
+}
 /* USER CODE END 0 */
 
 /**
@@ -98,18 +117,114 @@ int main(void)
   MX_TIM6_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+    HAL_IWDG_Refresh(&hiwdg);
 
-  /* USER CODE END 2 */
+    if (MPU9250_Init(&imu, &hi2c3) == MPU9250_OK)
+    {
+      HAL_IWDG_Refresh(&hiwdg);
+
+      if (MPU9250_CalibrateGyro(&imu, 100U) == MPU9250_OK)
+      {
+        imu_fault = 0U;
+      }
+      else
+      {
+        imu_fault = 1U;
+      }
+
+      HAL_IWDG_Refresh(&hiwdg);
+    }
+    else
+    {
+      imu_fault = 1U;
+    }
+    /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
     /* USER CODE END WHILE */
+	  /* USER CODE BEGIN 3 */
+	  HAL_IWDG_Refresh(&hiwdg);
 
-    /* USER CODE BEGIN 3 */
-  }
-  /* USER CODE END 3 */
+	  	  if (imu_fault == 0U)
+	  	  {
+	  	    if (MPU9250_ReadAll(&imu) == MPU9250_OK)
+	  	    {
+	  	      imu_err_count = 0U;
+	  	      HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);              /* Yesil: Canli okuma */
+	  	      HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_RESET);
+
+	  	      /* 50 ms dongu -> dt = 0.05f */
+	  	      update_complementary_filter(&imu, 0.05f);
+
+	  	    int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf),
+	  	                       "A:%.2f,%.2f,%.2f | G:%.1f,%.1f | R:%.1f P:%.1f\r\n",
+	  	                       imu.ax_g, imu.ay_g, imu.az_g,
+	  	                       imu.gx_dps, imu.gy_dps,
+	  	                       roll_deg, pitch_deg);
+	  	      if (len > 0)
+	  	      {
+	  	        CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
+	  	      }
+	  	    }
+	  	    else
+	  	    {
+	  	      imu_err_count++;
+	  	      if (imu_err_count >= 3U)
+	  	      {
+	  	        /* 3 ardisik hata -> Fail-Safe durumuna gec ve hatti temizle */
+	  	        imu_fault = 1U;
+	  	        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+	  	        HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);
+	  	        MPU9250_I2C3_BusRecovery(&hi2c3);
+
+	  	        int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf), "FAULT: IMU_TIMEOUT\r\n");
+	  	        if (len > 0)
+	  	        {
+	  	          CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
+	  	        }
+	  	      }
+	  	    }
+	  	  }
+	  	  else
+	  	  {
+	  	    /* Hata durumunda sistem donmaz, periyodik olarak hatti kurtarip tekrar dener */
+	  	    static uint8_t retry_tick = 0U;
+	  	    retry_tick++;
+	  	    if (retry_tick >= 10U)
+	  	    {
+	  	      retry_tick = 0U;
+	  	      MPU9250_I2C3_BusRecovery(&hi2c3);
+
+	  	      /* Kablo geri takilirken eski gyro bias'ini koru */
+	  	      float saved_gx = imu.gx_bias;
+	  	      float saved_gy = imu.gy_bias;
+	  	      float saved_gz = imu.gz_bias;
+
+	  	      if (MPU9250_Init(&imu, &hi2c3) == MPU9250_OK)
+	  	      {
+	  	        imu.gx_bias = saved_gx;
+	  	        imu.gy_bias = saved_gy;
+	  	        imu.gz_bias = saved_gz;
+	  	        imu_fault = 0U;
+	  	        imu_err_count = 0U;
+	  	      }
+	  	      else
+	  	      {
+	  	        int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf), "FAULT: WAITING_IMU\r\n");
+	  	        if (len > 0)
+	  	        {
+	  	          CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
+	  	        }
+	  	      }
+	  	    }
+	  	  }
+
+
+	  	  HAL_Delay(50);
+}
 }
 
 /**
