@@ -66,6 +66,8 @@ void Error_Handler(void);
 #define LED_clamp_GPIO_Port GPIOD
 #define Led_fault_Pin GPIO_PIN_14
 #define Led_fault_GPIO_Port GPIOD
+#define E_stop_Pin GPIO_PIN_15
+#define E_stop_GPIO_Port GPIOD
 
 /* USER CODE BEGIN Private defines */
 
