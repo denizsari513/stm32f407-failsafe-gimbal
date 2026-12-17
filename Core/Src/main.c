@@ -37,7 +37,12 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum
+{
+  SYS_STATE_NORMAL = 0U,
+  SYS_STATE_FAULT  = 1U,
+  SYS_STATE_ESTOP  = 2U
+} SystemState_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -64,6 +69,16 @@ static volatile uint8_t tim6_tick_flag = 0U;
 
 #define ADC_DMA_BUF_LEN  (16U)
 static volatile uint16_t adc_dma_buf[ADC_DMA_BUF_LEN];
+
+/* STM32CubeMonitor (.elf) uzerinden izlenecek global degiskenler */
+volatile uint8_t  g_sys_state       = (uint8_t)SYS_STATE_NORMAL; /* 0:NORMAL, 1:FAULT, 2:E-STOP */
+volatile float    g_roll_deg        = 0.0f;
+volatile float    g_pitch_deg       = 0.0f;
+volatile float    g_pot_gain        = 1.0f;
+volatile uint16_t g_us_roll         = 1500U;
+volatile uint16_t g_us_pitch        = 1500U;
+volatile uint8_t  g_iwdg_reset_flag = 0U;
+volatile uint8_t  g_estop_latched   = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -77,19 +92,25 @@ void SystemClock_Config(void);
 #define RAD_TO_DEG    (57.2957795f)
 #define COMP_ALPHA    (0.98f)
 
-static float roll_deg = 0.0f;
-static float pitch_deg = 0.0f;
+static const char *state_to_str(uint8_t st)
+{
+  switch ((SystemState_t)st)
+  {
+    case SYS_STATE_NORMAL: return "NORMAL";
+    case SYS_STATE_FAULT:  return "FAULT";
+    case SYS_STATE_ESTOP:  return "E-STOP";
+    default:               return "FAULT";
+  }
+}
 
 static void update_complementary_filter(const MPU9250_t *s, float dt)
 {
   float roll_acc  = atan2f(s->ay_g, s->az_g) * RAD_TO_DEG;
   float pitch_acc = atan2f(-s->ax_g, sqrtf((s->ay_g * s->ay_g) + (s->az_g * s->az_g))) * RAD_TO_DEG;
 
-  roll_deg  = COMP_ALPHA * (roll_deg  + (s->gx_dps * dt)) + ((1.0f - COMP_ALPHA) * roll_acc);
-  pitch_deg = COMP_ALPHA * (pitch_deg + (s->gy_dps * dt)) + ((1.0f - COMP_ALPHA) * pitch_acc);
+  g_roll_deg  = COMP_ALPHA * (g_roll_deg  + (s->gx_dps * dt)) + ((1.0f - COMP_ALPHA) * roll_acc);
+  g_pitch_deg = COMP_ALPHA * (g_pitch_deg + (s->gy_dps * dt)) + ((1.0f - COMP_ALPHA) * pitch_acc);
 }
-
-static float pot_gain = 1.0f;
 
 static float read_pot_gain(void)
 {
@@ -102,9 +123,8 @@ static float read_pot_gain(void)
   float avg_raw = (float)sum / (float)ADC_DMA_BUF_LEN;
   float target_gain = (avg_raw / 4095.0f) * 1.5f; /* 0.00 .. 1.50 */
 
-  /* Hafif EMA filtresi ile yumusak gecis */
-  pot_gain = (0.85f * pot_gain) + (0.15f * target_gain);
-  return pot_gain;
+  g_pot_gain = (0.85f * g_pot_gain) + (0.15f * target_gain);
+  return g_pot_gain;
 }
 /* USER CODE END 0 */
 
@@ -145,16 +165,16 @@ int main(void)
   MX_TIM6_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
-    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST) != RESET)
+  if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST) != RESET)
     {
-      /* Son acilis IWDG Watchdog reseti yuzunden oldu -> Turuncu LED yak */
+      g_iwdg_reset_flag = 1U;
       HAL_GPIO_WritePin(GPIOD, GPIO_PIN_13, GPIO_PIN_SET);
     }
     else
     {
+      g_iwdg_reset_flag = 0U;
       HAL_GPIO_WritePin(GPIOD, GPIO_PIN_13, GPIO_PIN_RESET);
     }
-    /* Bayraklari temizlemezsen normal resetlerde de yanik kalir */
     __HAL_RCC_CLEAR_RESET_FLAGS();
 
   HAL_IWDG_Refresh(&hiwdg);
@@ -197,102 +217,126 @@ int main(void)
         {
     /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
-          if (tim6_tick_flag != 0U)
-          {
-            tim6_tick_flag = 0U;
-            HAL_IWDG_Refresh(&hiwdg);
+    	  /* USER CODE BEGIN 3 */
+    	      if (tim6_tick_flag != 0U)
+    	      {
+    	        tim6_tick_flag = 0U;
+    	        HAL_IWDG_Refresh(&hiwdg);
 
+    	        /* DMA arka planda aktigi icin analog kazanci her state'te guncel tut */
+    	        float gain = read_pot_gain();
 
-            if (imu_fault == 0U)
-            {
-              if (MPU9250_ReadAll(&imu) == MPU9250_OK)
-              {
-                imu_err_count = 0U;
-                HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_RESET);
+    	        /* 1. Durum onceligi: E-STOP > FAULT > NORMAL */
+    	        if (g_estop_latched != 0U)
+    	        {
+    	          g_sys_state = (uint8_t)SYS_STATE_ESTOP;
+    	        }
+    	        else if (imu_fault != 0U)
+    	        {
+    	          g_sys_state = (uint8_t)SYS_STATE_FAULT;
+    	        }
+    	        else
+    	        {
+    	          g_sys_state = (uint8_t)SYS_STATE_NORMAL;
+    	        }
 
-                /* 100 Hz sabit ornekleme -> dt = 0.01 s */
-                update_complementary_filter(&imu, 0.01f);
+    	        /* 2. Aktif state islemleri ve dahili LED kontrolu */
+    	        switch ((SystemState_t)g_sys_state)
+    	        {
+    	          case SYS_STATE_ESTOP:
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_RESET);
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_SET);   /* Mavi: E-STOP */
+    	            break;
 
-                /* TIM3 CCR3 & CCR4 guncelle (Software Clamping: -60..+60 deg) */
-                float gain = read_pot_gain();
-                uint16_t us_roll  = Servo_SetAngle(&servo_roll,  roll_deg  * gain);
-                uint16_t us_pitch = Servo_SetAngle(&servo_pitch, pitch_deg * gain);
+    	          case SYS_STATE_NORMAL:
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_RESET);
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_RESET);
 
-                /* Telemetri ve Yesil LED: 100 Hz / 5 = 20 Hz */
-                static uint8_t telem_div = 0U;
-                telem_div++;
-                if (telem_div >= 5U)
-                {
-                  telem_div = 0U;
-                  HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);
+    	            if (MPU9250_ReadAll(&imu) == MPU9250_OK)
+    	            {
+    	              imu_err_count = 0U;
+    	              update_complementary_filter(&imu, 0.01f);
 
-                  int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf),
-                                     "R:%.1f (%uus) | P:%.1f (%uus) | K:%.2f\r\n",
-                                     roll_deg, us_roll, pitch_deg, us_pitch, gain);
-                  if (len > 0)
-                  {
-                    CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
-                  }
-                }
-              }
-              else
-              {
-                imu_err_count++;
-                if (imu_err_count >= 3U)
-                {
-                  /* Fail-Safe: Servolari guvenli merkeze al, I2C hattini temizle */
-                  imu_fault = 1U;
-                  Servo_SetNeutral(&servo_roll);
-                  Servo_SetNeutral(&servo_pitch);
-                  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
-                  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);
-                  MPU9250_I2C3_BusRecovery(&hi2c3);
+    	              /* EXTI0 kesmesi bu arada tetiklendiyse komutu ezme */
+    	              if (g_estop_latched == 0U)
+    	              {
+    	                g_us_roll  = Servo_SetAngle(&servo_roll,  g_roll_deg  * gain);
+    	                g_us_pitch = Servo_SetAngle(&servo_pitch, g_pitch_deg * gain);
+    	              }
+    	            }
+    	            else
+    	            {
+    	              imu_err_count++;
+    	              if (imu_err_count >= 3U)
+    	              {
+    	                /* Fail-Freeze: TIM3 CCR degerlerine dokunma, son gecerli acida kal */
+    	                imu_fault   = 1U;
+    	                g_sys_state = (uint8_t)SYS_STATE_FAULT;
 
-                  int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf), "FAULT: IMU_TIMEOUT\r\n");
-                  if (len > 0)
-                  {
-                    CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
-                  }
-                }
-              }
-            }
-            else
-            {
-              /* 100 Hz'de 50 tick = 500 ms aralikla kurtarma dene */
-              static uint8_t retry_tick = 0U;
-              retry_tick++;
-              if (retry_tick >= 50U)
-              {
-                retry_tick = 0U;
-                MPU9250_I2C3_BusRecovery(&hi2c3);
+    	                HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+    	                HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);
+    	                MPU9250_I2C3_BusRecovery(&hi2c3);
+    	              }
+    	            }
+    	            break;
 
-                float saved_gx = imu.gx_bias;
-                float saved_gy = imu.gy_bias;
-                float saved_gz = imu.gz_bias;
+    	          case SYS_STATE_FAULT:
+    	          default:
+    	            /* Fail-Freeze: Servolar son gecerli g_us_roll / g_us_pitch konumunu tutar */
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_15, GPIO_PIN_RESET);
+    	            HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);   /* Kirmizi: FAULT */
 
-                if (MPU9250_Init(&imu, &hi2c3) == MPU9250_OK)
-                {
-                  imu.gx_bias = saved_gx;
-                  imu.gy_bias = saved_gy;
-                  imu.gz_bias = saved_gz;
-                  imu_fault = 0U;
-                  imu_err_count = 0U;
-                }
-                else
-                {
-                  int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf), "FAULT: WAITING_IMU\r\n");
-                  if (len > 0)
-                  {
-                    CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
-                  }
-                }
-              }
-            }
-          }
-        }
+    	            /* 500 ms aralikla otomatik I2C kurtarma dene */
+    	            static uint8_t retry_tick = 0U;
+    	            retry_tick++;
+    	            if (retry_tick >= 50U)
+    	            {
+    	              retry_tick = 0U;
+    	              MPU9250_I2C3_BusRecovery(&hi2c3);
 
-  /* USER CODE END 3 */
+    	              float saved_gx = imu.gx_bias;
+    	              float saved_gy = imu.gy_bias;
+    	              float saved_gz = imu.gz_bias;
+
+    	              if (MPU9250_Init(&imu, &hi2c3) == MPU9250_OK)
+    	              {
+    	                imu.gx_bias   = saved_gx;
+    	                imu.gy_bias   = saved_gy;
+    	                imu.gz_bias   = saved_gz;
+    	                imu_fault     = 0U;
+    	                imu_err_count = 0U;
+    	              }
+    	            }
+    	            break;
+    	        }
+
+    	        /* 3. Kesintisiz 20 Hz Seri Telemetri (NORMAL / FAULT / E-STOP hepsinde akar) */
+    	        static uint8_t telem_div = 0U;
+    	        telem_div++;
+    	        if (telem_div >= 5U)
+    	        {
+    	          telem_div = 0U;
+
+    	          if (g_sys_state == (uint8_t)SYS_STATE_NORMAL)
+    	          {
+    	            HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12); /* Yesil: NORMAL kalp atisi */
+    	          }
+
+    	          int len = snprintf(usb_tx_buf, sizeof(usb_tx_buf),
+    	                             "STATE:%s | R:%.1f | P:%.1f | K:%.2f | CMD:%uus,%uus\r\n",
+    	                             state_to_str(g_sys_state),
+    	                             g_roll_deg, g_pitch_deg, g_pot_gain,
+    	                             g_us_roll, g_us_pitch);
+    	          if (len > 0)
+    	          {
+    	            CDC_Transmit_FS((uint8_t *)usb_tx_buf, (uint16_t)len);
+    	          }
+    	        }
+    	      }
+    	    }
+    	    /* USER CODE END 3 */
 }
 
 /**
@@ -347,6 +391,27 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   if (htim->Instance == TIM6)
   {
     tim6_tick_flag = 1U;
+  }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == GPIO_PIN_0)
+  {
+    static uint32_t last_press_ms = 0U;
+    uint32_t now_ms = HAL_GetTick();
+
+    if ((now_ms - last_press_ms) >= 250U)
+    {
+      last_press_ms = now_ms;
+      g_estop_latched = (g_estop_latched == 0U) ? 1U : 0U;
+
+      if (g_estop_latched != 0U)
+      {
+        /* Anlik Fail-Freeze: TIM3 cikisina dokunmadan durumu hemen kilitle */
+        g_sys_state = (uint8_t)SYS_STATE_ESTOP;
+      }
+    }
   }
 }
 /* USER CODE END 4 */
